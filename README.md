@@ -20,7 +20,7 @@ sudo ./wifiguard trust     # run while on home/office Wi-Fi so it is left alone
 ./wifiguard status
 sudo ./wifiguard uninstall # remove the service and restore your settings
 ```
-Every network is treated as public unless you `trust` it. On a new untrusted network the service turns on the firewall and stealth mode immediately, waits until you have passed any captive portal, then switches to the fastest public DNS (and reverts if that DNS doesn't work there). When you return to a trusted network it restores your original settings. Networks are identified by gateway IP + MAC, because macOS hides SSIDs from scripts. Log: `/var/log/wifiguard.log`.
+Every network is treated as public unless you `trust` it. On a new untrusted network the service turns on the firewall and stealth mode immediately, waits until you have passed any captive portal, then switches to the fastest public DNS (and reverts if that DNS doesn't work there). When you return to a trusted network it restores your original settings. While connected to an untrusted network it also watches for attacks. It **notifies you and turns Wi-Fi off** if the router's MAC changes while its IP stays the same (ARP spoofing), or if two independent HTTPS sites both fail certificate verification (man-in-the-middle). A router address showing up under several IPs only triggers a notification, since some networks do that legitimately. Reconnecting re-runs the checks. Networks are identified by gateway IP + MAC, because macOS hides SSIDs from scripts. Log: `/var/log/wifiguard.log`.
 
 The service runs as root from a root-owned copy in `/usr/local/libexec`; re-run `install` after updating the script.
 

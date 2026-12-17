@@ -223,26 +223,67 @@ notify() {  # root daemons can't show UI directly; hop into the logged-in user's
 }
 log() { echo "$(date '+%F %T') $*"; }
 
+# Two independent HTTPS sites must BOTH fail certificate verification (curl exit 60/51/83).
+# Plain connection failures (portal, no route, timeout) are inconclusive and never count.
+tls_tamper() {
+  local h rc bad=0
+  for h in www.apple.com www.cloudflare.com; do
+    curl -s -m 8 -o /dev/null "https://$h"; rc=$?
+    case $rc in 60|51|83) bad=$((bad+1)) ;; esac
+  done
+  [ "$bad" -eq 2 ]
+}
+
+gateway_mac_duplicated() {  # weak signal (proxy ARP is legitimate on some networks): notify only
+  [ -n "$1" ] && [ "$(arp -an | awk '{print $4}' | grep -ciF "$1")" -gt 1 ]
+}
+
+block_wifi() {  # high-confidence attack signal: tell the user, then drop the connection
+  log "ATTACK SUSPECTED: $1. Turning Wi-Fi off."
+  notify "Wi-Fi turned off: $1. Reconnect only on a network you trust, or use a VPN."
+  networksetup -setairportpower "$WIFI_DEV" off
+}
+
 cmd_daemon() {
   need_root daemon
   log "wifiguard daemon started"
-  local last="__init__" id i
+  local last="__init__" id i gw mac tick=0 base_gw="" base_mac="" watching=0 dup_warned=0
   while sleep 5; do
     id=$(wifi_netid)
-    [ "$id" = "$last" ] && continue
-    last=$id
+    if [ "$id" = "$last" ]; then
+      # same network: keep watching it for attacks
+      if [ "$watching" = 1 ] && [ -n "$id" ]; then
+        tick=$((tick+1))
+        if [ $((tick % 12)) -eq 0 ]; then   # about once a minute
+          if tls_tamper; then block_wifi "HTTPS certificates are being forged (possible man-in-the-middle)"; last="__blocked__"; watching=0; continue; fi
+          if [ "$dup_warned" = 0 ] && gateway_mac_duplicated "${id#*/}"; then
+            dup_warned=1; log "warning: router MAC under several IPs"
+            notify "Warning: router address appears under several IPs (possible ARP spoofing). Consider a VPN."
+          fi
+        fi
+      fi
+      continue
+    fi
+    gw=${id%%/*}; mac=${id#*/}
+    # same router IP but a different MAC while we were watching = ARP spoofing / rogue gateway
+    if [ "$watching" = 1 ] && [ -n "$id" ] && [ "$gw" = "$base_gw" ] && [ "$mac" != "$base_mac" ]; then
+      block_wifi "router MAC changed from $base_mac to $mac (possible ARP spoofing)"; last="__blocked__"; watching=0; continue
+    fi
+    last=$id; tick=0; dup_warned=0; watching=0
     [ -n "$id" ] || { log "no Wi-Fi default route"; continue; }
     if is_trusted "$id"; then
       log "trusted network $id"
       if [ -f "$STATE" ]; then cmd_off >/dev/null 2>&1; notify "Trusted network: protections relaxed"; fi
     else
       log "UNTRUSTED network $id: hardening"
+      base_gw=$gw; base_mac=$mac; watching=1
       restore_dns            # a fresh network may have a captive portal that needs its own DNS first
       harden_fw >/dev/null 2>&1
       notify "Public Wi-Fi detected: firewall and stealth mode on"
-      for i in $(seq 1 60); do   # wait up to 10 min for portal login, then switch DNS
+      for i in $(seq 1 60); do   # wait up to 10 min for portal login, then verify + switch DNS
         [ "$(wifi_netid)" = "$id" ] || { last="__changed__"; break; }
         if portal_clear; then
+          if tls_tamper; then block_wifi "HTTPS certificates are being forged (possible man-in-the-middle)"; last="__blocked__"; watching=0; break; fi
           if harden_dns >/dev/null 2>&1; then log "DNS hardened"; notify "Fast DNS enabled"; else log "DNS hardening skipped"; fi
           break
         fi
