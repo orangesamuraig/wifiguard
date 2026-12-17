@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+# wifiguard - make public Wi-Fi safer on macOS without giving up speed.
+#
+#   wifiguard check      audit the current network (read-only)
+#   wifiguard speed      benchmark DNS resolvers + download speed (read-only)
+#   wifiguard on         harden: firewall + stealth, fastest encrypted-capable DNS (sudo)
+#   wifiguard off        restore everything `on` changed (sudo)
+#   wifiguard doh        write a DNS-over-HTTPS profile to install (encrypts DNS)
+#   wifiguard watch      alert if the gateway's MAC changes (ARP spoofing / MITM)
+#
+# No dependencies beyond tools shipped with macOS.
+
+set -u
+VERSION="1.0.0"
+STATE_DIR="$HOME/.wifiguard"
+STATE="$STATE_DIR/state"
+mkdir -p "$STATE_DIR"
+
+if [ -t 1 ]; then R=$'\e[31m'; G=$'\e[32m'; Y=$'\e[33m'; B=$'\e[1m'; N=$'\e[0m'; else R=; G=; Y=; B=; N=; fi
+ok()   { echo "  ${G}✔${N} $*"; }
+warn() { echo "  ${Y}!${N} $*"; WARNS=$((WARNS+1)); }
+bad()  { echo "  ${R}✘${N} $*"; BADS=$((BADS+1)); }
+hdr()  { echo; echo "${B}$*${N}"; }
+BADS=0; WARNS=0
+
+[ "$(uname)" = Darwin ] || { echo "wifiguard supports macOS only."; exit 1; }
+
+WIFI_DEV=$(networksetup -listallhardwareports | awk '/Wi-Fi|AirPort/{f=1} f&&/Device:/{print $2; exit}')
+WIFI_SVC=$(networksetup -listallhardwareports | awk '/Hardware Port: (Wi-Fi|AirPort)/{sub("Hardware Port: ","");print; exit}')
+[ -n "${WIFI_DEV:-}" ] || { echo "No Wi-Fi interface found."; exit 1; }
+
+FW=/usr/libexec/ApplicationFirewall/socketfilterfw
+GATEWAY=$(route -n get default 2>/dev/null | awk '/gateway:/{print $2}')
+
+need_root() { [ "$(id -u)" -eq 0 ] || { echo "This needs sudo:  sudo $0 $1"; exit 1; }; }
+
+ssid() { ipconfig getsummary "$WIFI_DEV" 2>/dev/null | awk -F' : ' '/ SSID /{print $2; exit}'; }
+
+# ---------- check ----------
+cmd_check() {
+  hdr "Network"
+  local s; s=$(ssid)
+  if [ -z "$s" ] || [ "$s" = "<redacted>" ]; then echo "  SSID: (hidden by macOS privacy)"; else echo "  SSID: $s"; fi
+  local sec
+  sec=$(system_profiler SPAirPortDataType 2>/dev/null | awk '/Current Network Information:/{f=1} f&&/Security:/{sub(/.*Security: */,"");print;exit}')
+  case "$sec" in
+    "")               warn "Could not read Wi-Fi security type (macOS hides it without Location permission). Assume shared/public: use a VPN." ;;
+    *None*|*Open*)    bad "Network is OPEN (no Wi-Fi encryption). Anyone nearby can read unencrypted traffic. Use a VPN." ;;
+    *WEP*)            bad "WEP encryption is broken. Treat this like an open network." ;;
+    *WPA3*)           ok "Security: $sec" ;;
+    *)                warn "Security: $sec (shared-password networks let other users sniff you; use a VPN)" ;;
+  esac
+
+  hdr "Captive portal / interception"
+  local cp; cp=$(curl -s -m 5 http://captive.apple.com/hotspot-detect.html 2>/dev/null)
+  if echo "$cp" | grep -q Success; then ok "Direct internet access (no captive portal)"
+  else warn "Captive portal or blocked HTTP. Log in via the portal before relying on any checks below."; fi
+
+  local out
+  if out=$(curl -sS -m 8 -o /dev/null -w '%{ssl_verify_result}' https://www.apple.com 2>&1) && [ "$out" = 0 ]; then
+    ok "TLS certificates verify normally (no HTTPS interception detected)"
+  else bad "TLS verification failed for apple.com: possible man-in-the-middle. Do NOT log in to anything."; fi
+
+  hdr "Gateway / ARP"
+  if [ -n "$GATEWAY" ]; then
+    ping -c1 -t1 "$GATEWAY" >/dev/null 2>&1
+    local gmac; gmac=$(arp -n "$GATEWAY" 2>/dev/null | awk '{print $4}')
+    echo "  Gateway $GATEWAY ($gmac)"
+    local dup; dup=$(arp -an | awk '$4!="(incomplete)"&&$4!="ff:ff:ff:ff:ff:ff"{print $4}' | sort | uniq -d | head -3)
+    if [ -n "$dup" ] && echo "$dup" | grep -qi "$gmac"; then
+      bad "Gateway MAC appears under multiple IPs: classic ARP-spoofing sign. Leave this network or use a VPN."
+    else ok "No duplicate-MAC ARP anomalies"; fi
+  else warn "No default gateway found"; fi
+
+  hdr "DNS"
+  local dns; dns=$(scutil --dns | awk '/nameserver\[/{print $3}' | sort -u | tr '\n' ' ')
+  echo "  Resolvers: $dns"
+  if [ -f "$STATE" ] && grep -q '^dns_changed=1' "$STATE"; then ok "wifiguard DNS active"
+  elif [ -n "$(networksetup -getdnsservers "$WIFI_SVC" | grep -E '^[0-9]')" ]; then ok "DNS manually set (not hotspot-provided)"
+  else warn "Using network-provided DNS (hostile hotspots can spoof or log it). Run: sudo wifiguard on"; fi
+  if profiles show -type configuration 2>/dev/null | grep -qi dnsSettings; then ok "Encrypted DNS (DoH) profile installed"; else warn "No encrypted-DNS profile. Run: wifiguard doh"; fi
+
+  hdr "This Mac"
+  if "$FW" --getglobalstate 2>/dev/null | grep -q enabled; then ok "Firewall on"; else bad "Firewall off. Run: sudo wifiguard on"; fi
+  if "$FW" --getstealthmode 2>/dev/null | grep -qi "is on\|enabled"; then ok "Stealth mode on (ignores pings/probes)"; else warn "Stealth mode off. Run: sudo wifiguard on"; fi
+  local lp; lp=$(netstat -an -p tcp 2>/dev/null | awk '$6=="LISTEN" && $4 !~ /^(127\.0\.0\.1|::1|localhost)\./ {print $4}' | sed 's/.*\.//' | sort -un | tr '\n' ' ')
+  if [ -n "$lp" ]; then warn "Services listening on the network, ports: $lp (5000/7000 = AirPlay Receiver; also check File/Screen Sharing and Remote Login in System Settings > Sharing)"; else ok "No services exposed on the network"; fi
+
+  hdr "Summary"
+  echo "  ${BADS} serious, ${WARNS} warnings."
+  [ "$BADS" -eq 0 ] || echo "  ${R}Use a VPN or leave this network until the serious items are resolved.${N}"
+}
+
+# ---------- speed ----------
+declare_resolvers() {
+  RESOLVERS="1.1.1.1 1.0.0.1 9.9.9.9 8.8.8.8 94.140.14.14"
+  local dhcp; dhcp=$(scutil --dns | awk '/nameserver\[0\]/{print $3; exit}')
+  [ -n "$dhcp" ] && RESOLVERS="$dhcp $RESOLVERS"
+  RESOLVERS=$(echo $RESOLVERS | tr ' ' '\n' | awk '!seen[$0]++' | tr '\n' ' ')
+}
+
+bench_dns() {  # prints "avg_ms ip" lines sorted
+  declare_resolvers
+  local domains="apple.com google.com cloudflare.com wikipedia.org github.com amazon.com"
+  for r in $RESOLVERS; do
+    local tot=0 n=0
+    for pass in 1 2; do
+      for d in $domains; do
+        local t; t=$(dig @"$r" "$d" +time=1 +tries=1 2>/dev/null | awk '/Query time/{print $4}')
+        if [ "$pass" = 2 ] && [ -n "$t" ]; then tot=$((tot+t)); n=$((n+1)); fi
+      done
+    done
+    if [ "$n" -gt 0 ]; then echo "$((tot/n)) $r"; fi
+  done | sort -n
+}
+
+cmd_speed() {
+  hdr "DNS resolver latency (avg ms, lower is faster)"
+  local res; res=$(bench_dns)
+  [ -n "$res" ] || { echo "  No resolver answered (captive portal? blocked UDP 53?)."; }
+  echo "$res" | awk '{printf "  %4d ms  %s\n",$1,$2}'
+  hdr "Throughput (Apple networkQuality, ~15s)"
+  if command -v networkQuality >/dev/null; then
+    networkQuality -s -M 12 2>/dev/null | awk '/Downlink capacity|Uplink capacity|Idle Latency|Responsiveness/{print "  "$0}' || true
+  else echo "  networkQuality needs macOS 12+"; fi
+}
+
+# ---------- on / off ----------
+cmd_on() {
+  need_root on
+  local pre_fw pre_stealth pre_dns
+  pre_fw=$("$FW" --getglobalstate | grep -q enabled && echo on || echo off)
+  pre_stealth=$("$FW" --getstealthmode | grep -qi "is on\|enabled" && echo on || echo off)
+  pre_dns=$(networksetup -getdnsservers "$WIFI_SVC" | tr '\n' ' ')
+  if ! grep -q '^dns_changed=1' "$STATE" 2>/dev/null; then   # keep ORIGINAL values on repeat runs
+    { echo "fw=$pre_fw"; echo "stealth=$pre_stealth"; echo "dns=$pre_dns"; echo "dns_changed=1"; } > "$STATE"
+  fi
+  hdr "Hardening"
+  "$FW" --setglobalstate on >/dev/null && ok "Firewall on"
+  "$FW" --setstealthmode on >/dev/null && ok "Stealth mode on"
+
+  hdr "Picking fastest DNS"
+  local best; best=$(bench_dns | head -3 | awk '{print $2}' | head -2 | tr '\n' ' ')
+  # Prefer the fastest public resolver(s); skip network-provided DNS (hostile on public Wi-Fi)
+  local pub; pub=$(bench_dns | awk '$2 ~ /^(1\.1\.1\.1|1\.0\.0\.1|9\.9\.9\.9|8\.8\.8\.8|94\.140\.14\.14)$/{print $2}' | head -2 | tr '\n' ' ')
+  [ -n "$pub" ] || pub="1.1.1.1 9.9.9.9"
+  networksetup -setdnsservers "$WIFI_SVC" $pub && ok "DNS set to: $pub"
+  dscacheutil -flushcache; killall -HUP mDNSResponder 2>/dev/null
+  echo
+  echo "  Next: ${B}wifiguard doh${N} to encrypt DNS, and use a VPN for anything sensitive."
+  echo "  Undo everything with: sudo wifiguard off"
+}
+
+cmd_off() {
+  need_root off
+  [ -f "$STATE" ] || { echo "Nothing to restore."; exit 0; }
+  . "$STATE" 2>/dev/null
+  local dnsv; dnsv=$(grep '^dns=' "$STATE" | cut -d= -f2-)
+  if [ -z "${dnsv// /}" ] || echo "$dnsv" | grep -q "any DNS"; then networksetup -setdnsservers "$WIFI_SVC" Empty; else networksetup -setdnsservers "$WIFI_SVC" $dnsv; fi
+  [ "$(grep '^stealth=' "$STATE" | cut -d= -f2)" = off ] && "$FW" --setstealthmode off >/dev/null
+  [ "$(grep '^fw=' "$STATE" | cut -d= -f2)" = off ] && "$FW" --setglobalstate off >/dev/null
+  rm -f "$STATE"; dscacheutil -flushcache; killall -HUP mDNSResponder 2>/dev/null
+  ok "Restored previous DNS and firewall settings"
+}
+
+# ---------- doh ----------
+cmd_doh() {
+  local f="$STATE_DIR/wifiguard-doh.mobileconfig"
+  cat > "$f" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+ <key>PayloadType</key><string>Configuration</string>
+ <key>PayloadVersion</key><integer>1</integer>
+ <key>PayloadIdentifier</key><string>local.wifiguard.doh</string>
+ <key>PayloadUUID</key><string>$(uuidgen)</string>
+ <key>PayloadDisplayName</key><string>wifiguard: encrypted DNS (Cloudflare)</string>
+ <key>PayloadContent</key><array><dict>
+  <key>PayloadType</key><string>com.apple.dnsSettings.managed</string>
+  <key>PayloadVersion</key><integer>1</integer>
+  <key>PayloadIdentifier</key><string>local.wifiguard.doh.dns</string>
+  <key>PayloadUUID</key><string>$(uuidgen)</string>
+  <key>PayloadDisplayName</key><string>Cloudflare DoH</string>
+  <key>DNSSettings</key><dict>
+   <key>DNSProtocol</key><string>HTTPS</string>
+   <key>ServerURL</key><string>https://cloudflare-dns.com/dns-query</string>
+   <key>ServerAddresses</key><array><string>1.1.1.1</string><string>1.0.0.1</string></array>
+  </dict>
+ </dict></array>
+</dict></plist>
+EOF
+  ok "Wrote $f"
+  echo "  Open it, then approve in System Settings > Privacy & Security > Profiles."
+  open "$f" 2>/dev/null
+}
+
+# ---------- watch ----------
+cmd_watch() {
+  [ -n "$GATEWAY" ] || { echo "No gateway; not connected?"; exit 1; }
+  ping -c1 -t1 "$GATEWAY" >/dev/null 2>&1
+  local base; base=$(arp -n "$GATEWAY" | awk '{print $4}')
+  echo "Watching gateway $GATEWAY ($base). Ctrl-C to stop."
+  while sleep 5; do
+    ping -c1 -t1 "$GATEWAY" >/dev/null 2>&1
+    local now; now=$(arp -n "$GATEWAY" | awk '{print $4}')
+    if [ -n "$now" ] && [ "$now" != "$base" ]; then
+      echo "${R}ALERT:${N} gateway MAC changed $base -> $now (possible ARP spoofing)"
+      osascript -e 'display notification "Gateway MAC changed - possible ARP spoofing. Disconnect or use a VPN." with title "wifiguard"' 2>/dev/null
+      base=$now
+    fi
+  done
+}
+
+case "${1:-}" in
+  check) cmd_check ;;
+  speed) cmd_speed ;;
+  on)    cmd_on ;;
+  off)   cmd_off ;;
+  doh)   cmd_doh ;;
+  watch) cmd_watch ;;
+  -v|--version) echo "wifiguard $VERSION" ;;
+  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac
